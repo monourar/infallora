@@ -15,8 +15,8 @@ This distribution bundles third-party command-line tools:
 | Tauri / Rust runtime | Apache-2.0 / MIT | https://github.com/tauri-apps/tauri |
 
 `LICENSE-GPLv3.txt` contains the full GNU General Public License version 3,
-which governs the bundled ffmpeg and ffprobe binaries. Those binaries are
-distributed verbatim from the official `ffmpeg-release-essentials.zip` build.
+which governs the bundled ffmpeg binary. It is distributed verbatim from
+the official BtbN FFmpeg-Builds GPL build.
 
 The corresponding source code for the bundled binaries can be obtained from
 the upstream projects listed above.
