@@ -10,7 +10,8 @@ This distribution bundles third-party command-line tools:
 | Component | License | Source |
 |---|---|---|
 | yt-dlp.exe | Unlicense (public domain) | https://github.com/yt-dlp/yt-dlp |
-| ffmpeg.exe / ffprobe.exe | GPLv3-or-later | https://ffmpeg.org/legal.html |
+| ffmpeg.exe | GPLv3-or-later | https://ffmpeg.org/legal.html |
+| aria2c.exe (Windows, embedded) | GPLv2-or-later | https://github.com/aria2/aria2 |
 | Tauri / Rust runtime | Apache-2.0 / MIT | https://github.com/tauri-apps/tauri |
 
 `LICENSE-GPLv3.txt` contains the full GNU General Public License version 3,

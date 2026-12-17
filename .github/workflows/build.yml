@@ -44,6 +44,13 @@ jobs:
           }
           $z.Dispose()
 
+      - name: Download aria2 (embedded for multi-connection speed)
+        shell: pwsh
+        run: |
+          curl.exe -L --retry 3 -o aria2.zip https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip
+          Expand-Archive aria2.zip -DestinationPath aria2-tmp -Force
+          Copy-Item (Get-ChildItem aria2-tmp -Recurse -Filter aria2c.exe | Select-Object -First 1).FullName aria2c.exe
+
       - name: Build signed installer
         shell: pwsh
         env:

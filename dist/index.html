@@ -19,12 +19,20 @@
   </div>
 
   <div class="app">
+    <div class="titlebar" id="titlebar" dir="ltr">
+      <div class="win-controls" role="group" aria-label="Window controls">
+        <button id="winClose" class="win-btn win-close" type="button" aria-label="Close" title="Close">×</button>
+        <button id="winMin" class="win-btn win-min" type="button" aria-label="Minimize" title="Minimize">−</button>
+        <button id="winMax" class="win-btn win-max" type="button" aria-label="Maximize" title="Maximize">+</button>
+      </div>
+    </div>
+
     <div id="island" class="island glass" role="status" aria-live="polite" hidden>
       <span class="island-skirt" aria-hidden="true"></span>
       <span id="islandAlert" class="island-alert" aria-hidden="true" hidden></span>
       <button id="islandToggle" class="island-main" type="button" aria-expanded="false" aria-label="Download activity, tap for details">
         <span class="island-orb" aria-hidden="true">
-          <img src="logo.png" alt="">
+          <img src="logo-128.png" alt="">
           <span id="islandBadge" class="island-badge" hidden>0</span>
         </span>
         <span class="island-copy">
@@ -47,7 +55,7 @@
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark glass" aria-hidden="true">
-          <img src="logo.png" alt="">
+          <img src="logo-128.png" alt="">
         </span>
         <div class="brand-text">
           <h1>Infallora</h1>
@@ -229,7 +237,7 @@
   <div id="settingsOverlay" class="settings-overlay" hidden>
     <div class="set-shell">
       <aside class="set-sidebar">
-        <div class="set-side-head"><img class="set-side-logo" src="logo.png" alt=""><div><strong>settings</strong><span><span dir="ltr">v0.4.5</span> · <span data-i18n="set.version-suffix">local</span></span></div></div>
+        <div class="set-side-head"><img class="set-side-logo" src="logo-128.png" alt=""><div><strong>settings</strong><span><span dir="ltr">v0.5.0</span> · <span data-i18n="set.version-suffix">local</span></span></div></div>
         <nav class="set-nav" aria-label="Settings sections">
           <button class="set-nav-item active" data-section="appearance" type="button">
             <img class="icon glass-icon" src="icons/sun.svg" alt="">
@@ -322,6 +330,10 @@
                 </span>
               </div>
               <p class="set-help">Keeps color and opacity changes, removes travel and ripple effects.</p>
+            </div>
+            <div class="set-row">
+              <div class="set-switch-row"><span class="set-row-label">low power performance</span><span class="switch-wrap"><span id="lowPowerState" class="switch-state">off</span><button id="lowPower" class="set-switch" type="button" aria-pressed="false"><i></i></button></span></div>
+              <p class="set-help">Solid fills instead of glass blur and background effects. Faster and lighter on weak PCs.</p>
             </div>
           </div>
         </section>
@@ -480,6 +492,16 @@
               <input id="extraArgs" class="set-input" type="text" placeholder="--no-warnings ..." spellcheck="false">
             </div>
             <div class="set-row">
+              <div class="set-row-head"><span class="set-row-label">download fragments (speed)</span></div>
+              <div class="set-seg" role="group" aria-label="Concurrent fragments">
+                <button type="button" data-group="fragments" data-value="1">1x</button>
+                <button type="button" data-group="fragments" data-value="4">4x</button>
+                <button type="button" data-group="fragments" data-value="8">8x</button>
+                <button type="button" data-group="fragments" data-value="16">16x</button>
+              </div>
+              <p class="set-help">Parallel pieces per download. Higher = closer to full speed on fragmented sources; 16x can strain weak connections.</p>
+            </div>
+            <div class="set-row">
               <div class="set-row-head"><span class="set-row-label">max concurrent downloads</span></div>
               <div class="set-seg" role="group" aria-label="Max concurrent">
                 <button type="button" data-group="concurrent" data-value="1">1</button>
@@ -510,7 +532,7 @@
           </div>
           <div class="set-group">
             <h3 data-i18n="set.appUpdates">app updates</h3>
-            <p class="set-help" data-i18n="set.currentVersion">Current version: 0.2.2</p>
+            <p class="set-help" data-i18n="set.currentVersion">Current version: 0.5.0</p>
             <p class="set-help" data-i18n="set.autoUpdateHelp">When on, new versions install automatically. You still get a popup.</p>
             <div class="set-row">
               <div class="set-row-head"><span class="set-row-label" data-i18n="set.autoUpdateApp">auto-update app</span></div>
@@ -530,9 +552,9 @@
 
         <section id="section-about" class="set-section">
           <div class="set-group">
-            <img class="about-logo" src="logo.png" alt="Infallora logo">
+            <img class="about-logo" src="logo-128.png" alt="Infallora logo">
             <h3>Infallora</h3>
-            <p class="set-help" data-i18n="set.aboutApp">A local video downloader built with Rust, Tauri, yt-dlp and ffmpeg. Version 0.2.2. No account, no telemetry, no cloud.</p>
+            <p class="set-help" data-i18n="set.aboutApp">A local video downloader built with Rust, Tauri, yt-dlp and ffmpeg. Version 0.5.0. No account, no telemetry, no cloud.</p>
             <p class="set-help">It uses yt-dlp under the hood, so it supports thousands of video and social sites.</p>
             <p class="set-help">For private or members-only videos, export cookies.txt from your signed-in browser and place it next to Infallora.exe. Infallora picks it up automatically — no setup needed for public videos.</p>
           </div>
@@ -595,12 +617,13 @@
     </div>
   </div>
   <div id="toasts" class="toasts" aria-live="polite" aria-label="Notifications"></div>
-  <script>window.INFALLORA_VERSION = '0.4.5';</script>
+  <script>window.INFALLORA_VERSION = '0.5.0';</script>
   <script src="translations.js"></script>
   <script src="i18n.js"></script>
   <script src="app.js"></script>
   <script src="settings.js"></script>
   <script src="updates.js"></script>
-  <script src="engines.js"></script>
+  <!-- engines.js is lazy-loaded the first time Settings opens:
+       it used to spawn yt-dlp + hit GitHub on every startup. -->
 </body>
 </html>

@@ -171,28 +171,28 @@ const qualitySpec = setupSelect(
   $('qualitySelect'), $('qualityList'), $('qualityValue'),
   () => QUALITY_OPTIONS[mode],
   () => qualityValue,
-  (v) => { qualityValue = v; qualitySpec.valueEl.textContent = labelFor(QUALITY_OPTIONS[mode], v); closeSelect(); qualitySpec.trigger.focus(); }
+  (v) => { qualityValue = v; qualitySpec.valueEl.textContent = labelFor(QUALITY_OPTIONS[mode], v); closeSelect(); qualitySpec.trigger.focus(); schedulePersistMain(); }
 );
 
 const formatSpec = setupSelect(
   $('formatSelect'), $('formatList'), $('formatValue'),
   () => FORMAT_OPTIONS,
   () => formatValue,
-  (v) => { formatValue = v; formatSpec.valueEl.textContent = labelFor(FORMAT_OPTIONS, v); closeSelect(); formatSpec.trigger.focus(); }
+  (v) => { formatValue = v; formatSpec.valueEl.textContent = labelFor(FORMAT_OPTIONS, v); closeSelect(); formatSpec.trigger.focus(); schedulePersistMain(); }
 );
 
 const playlistQualitySpec = setupSelect(
   $('playlistQuality'), $('playlistQualityList'), $('playlistQualityValue'),
   () => QUALITY_OPTIONS[mode],
   () => qualityValue,
-  (v) => { qualityValue = v; renderQuality(); closeSelect(); playlistQualitySpec.trigger.focus(); }
+  (v) => { qualityValue = v; renderQuality(); closeSelect(); playlistQualitySpec.trigger.focus(); schedulePersistMain(); }
 );
 
 const playlistFormatSpec = setupSelect(
   $('playlistFormat'), $('playlistFormatList'), $('playlistFormatValue'),
   () => FORMAT_OPTIONS,
   () => formatValue,
-  (v) => { formatValue = v; renderFormats(); closeSelect(); playlistFormatSpec.trigger.focus(); }
+  (v) => { formatValue = v; renderFormats(); closeSelect(); playlistFormatSpec.trigger.focus(); schedulePersistMain(); }
 );
 
 function renderQuality() {
@@ -406,12 +406,28 @@ function render(items) {
   }
 }
 
+let pollInflight = false;
+let lastRenderSig = '';
+
+function itemsSignature(items) {
+  return items.map((i) => [i.id, i.status, Math.round(i.percent || 0), i.speed || '', i.eta || '', i.path || '', i.message || '', i.title || ''].join(':')).join('|');
+}
+
 async function poll() {
+  if (pollInflight || document.hidden) return;
+  pollInflight = true;
   try {
     const items = await invoke('get_downloads');
-    render(Array.isArray(items) ? items : []);
+    const arr = Array.isArray(items) ? items : [];
+    const sig = itemsSignature(arr);
+    if (sig !== lastRenderSig) {
+      lastRenderSig = sig;
+      render(arr);
+    }
   } catch (e) {
     console.warn('poll failed', e);
+  } finally {
+    pollInflight = false;
   }
 }
 
@@ -464,6 +480,7 @@ async function startDownload() {
   setUrlError(false);
 
   const outDir = $('dirInput').value.trim();
+  persistDownloadDir(outDir);
   const quality = qualityValue;
   const format = mode === 'video' ? formatValue : 'auto';
   if (playlistValue && playlistEntries.length && playlistSelected.size === 0) {
@@ -480,21 +497,27 @@ async function startDownload() {
   const styles = [];
   lastResolvedPaths = [];
   try {
-    for (const target of targets) {
-      let style = filenameValue;
+    // Resolve in parallel (was: sequential yt-dlp extraction per link —
+    // tens of seconds of dead time on playlists). Prompts stay sequential.
+    const infos = await Promise.all(targets.map(async (target) => {
       try {
-        const info = await invoke('resolve_output', { outDir, url: target.url, filenameStyle: filenameValue });
-        if (info && info.exists) {
-          lastResolvedPaths.push(info.path || info.filename || '');
-          const answer = await confirmExisting(info.filename || target.label || target.url);
-          if (answer === 'cancel') {
-            btn.disabled = false;
-            btn.classList.remove('is-loading');
-            return;
-          }
-          if (answer === 'copy') style = nextCopyStyle(info.filename || '', filenameValue);
+        return await invoke('resolve_output', { outDir, url: target.url, filenameStyle: filenameValue });
+      } catch (_) { return null; }
+    }));
+    for (let idx = 0; idx < targets.length; idx++) {
+      const target = targets[idx];
+      let style = filenameValue;
+      const info = infos[idx];
+      if (info && info.exists) {
+        lastResolvedPaths.push(info.path || info.filename || '');
+        const answer = await confirmExisting(info.filename || target.label || target.url);
+        if (answer === 'cancel') {
+          btn.disabled = false;
+          btn.classList.remove('is-loading');
+          return;
         }
-      } catch (_) { /* resolution is best-effort */ }
+        if (answer === 'copy') style = nextCopyStyle(info.filename || '', filenameValue);
+      }
       styles.push(style);
     }
   } catch (_) { /* resolution is best-effort */ }
@@ -642,6 +665,7 @@ document.querySelectorAll('.seg').forEach((button) => {
     mode = button.dataset.mode;
     $('segmented').dataset.index = String([...document.querySelectorAll('.seg')].indexOf(button));
     renderQuality();
+    schedulePersistMain();
   });
 });
 
@@ -953,6 +977,7 @@ function applyPreset(name) {
   $('segmented').dataset.index = String(segs.findIndex((s) => s.dataset.mode === mode));
   renderQuality();
   renderFormats();
+  schedulePersistMain();
 }
 
 document.querySelectorAll('.preset-chip').forEach((chip) => {
@@ -967,6 +992,7 @@ function syncPlaylist() {
 $('playlistMain').addEventListener('click', () => {
   playlistValue = !playlistValue;
   syncPlaylist();
+  schedulePersistMain();
   if (!playlistValue) {
     $('playlistPanel').hidden = true;
     playlistEntries = [];
@@ -989,19 +1015,91 @@ $('playlistNone').addEventListener('click', () => {
   renderPlaylist();
 });
 
+// --- Save folder persistence (was: never saved, reset to Downloads on restart) ---
+let lastSavedDir = null;
+let dirSaveTimer = 0;
+
+async function persistDownloadDir(dir) {
+  const value = String(dir == null ? $('dirInput').value : dir).trim();
+  if (value === lastSavedDir) return;
+  lastSavedDir = value;
+  try {
+    await invoke('set_download_dir', { dir: value });
+  } catch (_) {
+    try {
+      const s = await invoke('get_settings');
+      s.download_dir = value;
+      await invoke('set_settings', { settings: s });
+    } catch (_) { /* settings are optional */ }
+  }
+}
+
+function schedulePersistDir() {
+  window.clearTimeout(dirSaveTimer);
+  dirSaveTimer = window.setTimeout(() => persistDownloadDir(), 400);
+}
+
+// Persist main-window choices (mode/quality/...) instantly, debounced.
+// Was: only folder + theme survived a restart.
+let mainSaveTimer = 0;
+function schedulePersistMain() {
+  window.clearTimeout(mainSaveTimer);
+  mainSaveTimer = window.setTimeout(async () => {
+    try {
+      await invoke('patch_settings', { patch: {
+        mode, quality: qualityValue, format: formatValue,
+        bitrate: bitrateValue, codec: codecValue,
+        filename_style: filenameValue, subtitle_lang: subtitleValue,
+        metadata: metadataValue, playlist: playlistValue,
+        write_thumbnail: writeThumbnailValue, extra_args: extraArgsValue,
+      } });
+    } catch (_) { /* settings are optional */ }
+  }, 300);
+}
+
+$('dirInput').addEventListener('change', () => persistDownloadDir());
+$('dirInput').addEventListener('input', schedulePersistDir);
+
 $('pickFolderBtn').addEventListener('click', async () => {
   try {
     const path = await invoke('pick_folder');
-    if (path) $('dirInput').value = path;
+    if (path) {
+      $('dirInput').value = path;
+      await persistDownloadDir(path);
+    }
   } catch (e) {
     setHint(String(e), true);
   }
 });
 
+// --- macOS-style window controls + drag (native decorations are disabled) ---
+$('winClose').addEventListener('click', () => invoke('win_close').catch(() => {}));
+$('winMin').addEventListener('click', () => invoke('win_minimize').catch(() => {}));
+$('winMax').addEventListener('click', () => invoke('win_toggle_maximize').catch(() => {}));
+
+const titlebar = $('titlebar');
+titlebar.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.detail === 2) return;
+  if (e.target.closest('button, input, textarea, select, a')) return;
+  invoke('win_start_drag').catch(() => {});
+});
+titlebar.addEventListener('dblclick', (e) => {
+  if (e.target.closest('button, input, textarea, select, a')) return;
+  invoke('win_toggle_maximize').catch(() => {});
+});
+
+let enginesLoaded = false;
 $('settingsBtn').addEventListener('click', () => {
   const overlay = $('settingsOverlay');
   overlay.hidden = false;
   overlay.classList.add('is-open');
+  window.dispatchEvent(new CustomEvent('infallora:settings-open'));
+  if (!enginesLoaded) {
+    enginesLoaded = true;
+    const s = document.createElement('script');
+    s.src = 'engines.js';
+    document.body.appendChild(s);
+  }
 });
 
 $('cancelAllBtn').addEventListener('click', async () => {
@@ -1106,22 +1204,9 @@ $('themeToggle').addEventListener('click', async (e) => {
   themeTimer = window.setTimeout(() => root.classList.remove('theme-switching'), 360);
 });
 
-if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
-  document.addEventListener('pointermove', (e) => {
-    const el = e.target.closest && e.target.closest('.glass, .item');
-    if (!el) return;
-    el.classList.remove('is-idle');
-    const r = el.getBoundingClientRect();
-    el.style.setProperty('--px', `${(((e.clientX - r.left) / r.width) * 100).toFixed(1)}%`);
-    el.style.setProperty('--py', `${(((e.clientY - r.top) / r.height) * 100).toFixed(1)}%`);
-  }, { passive: true });
-  document.addEventListener('pointerout', (e) => {
-    const el = e.target.closest && e.target.closest('.glass, .item');
-    if (el && !el.contains(e.relatedTarget)) {
-      el.classList.add('is-idle');
-    }
-  });
-}
+// NOTE: the old document-level pointermove handler updated --px/--py on every
+// mouse move over .glass/.item elements, forcing gradient repaints at mouse
+// rate. Removed — biggest single cause of UI jank / high GPU memory.
 
 (async function init() {
   const saved = localStorage.getItem('infallora-theme');
@@ -1130,39 +1215,61 @@ if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
   renderQuality();
   renderFormats();
   try {
-    const dir = await invoke('default_dir');
-    if (dir) $('dirInput').value = dir;
-  } catch (_) {
-    setHint(t('hint.dirFail'), true);
-  }
-  try {
     const s = await invoke('get_settings');
     storedTheme = s && s.theme ? s.theme : null;
     if (s && (s.theme === 'light' || s.theme === 'dark')) applyTheme(s.theme);
     if (s && s.palette) document.documentElement.dataset.palette = s.palette;
-    if (s && s.download_dir) $('dirInput').value = s.download_dir;
+    if (s && s.download_dir && s.download_dir.trim()) {
+      $('dirInput').value = s.download_dir;
+      lastSavedDir = s.download_dir;
+    } else {
+      const dir = await invoke('default_dir');
+      if (dir) $('dirInput').value = dir;
+    }
     if (s && s.quality) { qualityValue = s.quality; $('qualityValue').textContent = labelFor(QUALITY_OPTIONS[mode], qualityValue); }
     if (s && s.format) { formatValue = s.format; $('formatValue').textContent = labelFor(FORMAT_OPTIONS, formatValue); }
     if (s && s.bitrate) bitrateValue = s.bitrate;
     if (s && s.codec) codecValue = s.codec;
+    if (s && s.low_power) document.documentElement.dataset.lowPower = 'true';
+    if (s && ['auto', 'video', 'audio', 'mute'].includes(s.mode)) {
+      mode = s.mode;
+      const segs = [...document.querySelectorAll('.seg')];
+      segs.forEach((sg) => {
+        const on = sg.dataset.mode === mode;
+        sg.classList.toggle('active', on);
+        sg.setAttribute('aria-pressed', String(on));
+      });
+      $('segmented').dataset.index = String(segs.findIndex((sg) => sg.dataset.mode === mode));
+      renderQuality();
+      renderFormats();
+    }
     if (s && s.filename_style) filenameValue = s.filename_style;
     if (s) { metadataValue = s.metadata !== false; playlistValue = s.playlist === true; writeThumbnailValue = s.write_thumbnail === true; extraArgsValue = s.extra_args || ''; }
     syncPlaylist();
-  } catch (_) { /* settings are optional */ }
-  poll();
-  setInterval(poll, 400);
-  window.setInterval(async () => {
+  } catch (_) {
     try {
-      const s = await invoke('get_settings');
-      if (s && s.theme && s.theme !== storedTheme) {
-        storedTheme = s.theme;
-        const resolved = s.theme === 'system'
-          ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-          : s.theme;
-        applyTheme(resolved);
-      }
+      const dir = await invoke('default_dir');
+      if (dir) $('dirInput').value = dir;
     } catch (_) { /* settings are optional */ }
-  }, 2000);
+  }
+  poll();
+  // Push instead of polling: backend emits downloads-changed (200ms throttle).
+  // A 5s poll remains only as a safety net if an event is ever missed.
+  try {
+    if (internals && internals.listen) {
+      const p = internals.listen('downloads-changed', (event) => {
+        const arr = Array.isArray(event.payload) ? event.payload : [];
+        const sig = itemsSignature(arr);
+        if (sig !== lastRenderSig) {
+          lastRenderSig = sig;
+          render(arr);
+        }
+      });
+      if (p && p.catch) p.catch(() => {});
+    }
+  } catch (_) { /* fall back to safety poll below */ }
+  setInterval(poll, 5000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 })();
 
 window.addEventListener('infallora:languagechange', () => {
@@ -1170,6 +1277,7 @@ window.addEventListener('infallora:languagechange', () => {
   formatSpec.valueEl.textContent = labelFor(FORMAT_OPTIONS, formatValue);
   renderQuality();
   renderFormats();
+  lastRenderSig = '';
   poll();
 });
 

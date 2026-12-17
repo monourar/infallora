@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
 
 /// Build a command that never opens a visible console window on Windows.
@@ -18,6 +19,21 @@ fn hidden_command(program: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Lock a mutex, recovering from poisoning instead of panicking the whole app.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Write a file atomically (tmp + rename) so a crash mid-write cannot corrupt it.
+fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -80,6 +96,9 @@ pub struct AppSettings {
     palette: String,
     speed_limit: String,
     multi_audio: bool,
+    mode: String,
+    low_power: bool,
+    concurrent_fragments: usize,
 }
 
 impl Default for AppSettings {
@@ -109,6 +128,9 @@ impl Default for AppSettings {
             palette: "violet".into(),
             speed_limit: String::new(),
             multi_audio: false,
+            mode: "auto".into(),
+            low_power: false,
+            concurrent_fragments: 8,
         }
     }
 }
@@ -160,15 +182,16 @@ fn load_history() -> Vec<DownloadItem> {
             item.eta.clear();
         }
     }
+    // Keep history bounded: newest 100 only (was: grows forever, slowed every poll).
+    if items.len() > 100 {
+        items.drain(..items.len() - 100);
+    }
     items
 }
 
 fn save_history(items: &[DownloadItem]) {
-    if let Ok(text) = serde_json::to_string_pretty(items) {
-        if let Some(dir) = history_path().parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(history_path(), text);
+    if let Ok(text) = serde_json::to_string(items) {
+        let _ = atomic_write(&history_path(), &text);
     }
 }
 
@@ -185,19 +208,57 @@ impl Default for DownloadState {
     }
 }
 
+fn app_handle_slot() -> &'static Mutex<Option<AppHandle>> {
+    static SLOT: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn last_emit_slot() -> &'static Mutex<Option<Instant>> {
+    static SLOT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Push progress to the UI instead of the frontend polling every 900ms.
+/// Throttled to 200ms unless the change is a status change (done/error/...).
+fn emit_downloads_changed(items: &Arc<Mutex<Vec<DownloadItem>>>, force: bool) {
+    {
+        let mut last = lock(last_emit_slot());
+        let now = Instant::now();
+        if !force {
+            if let Some(t) = *last {
+                if now.duration_since(t) < Duration::from_millis(200) {
+                    return;
+                }
+            }
+        }
+        *last = Some(now);
+    }
+    let handle = lock(app_handle_slot()).clone();
+    if let Some(h) = handle {
+        let list = lock(items).clone();
+        let _ = h.emit("downloads-changed", list);
+    }
+}
+
 fn update_item<F: FnOnce(&mut DownloadItem)>(items: &Arc<Mutex<Vec<DownloadItem>>>, id: u64, f: F) {
     let mut changed = false;
-    if let Ok(mut list) = items.lock() {
+    let mut pct_changed = false;
+    {
+        let mut list = lock(items);
         if let Some(item) = list.iter_mut().find(|i| i.id == id) {
             let before = item.status.clone();
+            let before_pct = item.percent as i32;
             f(item);
             changed = item.status != before;
+            pct_changed = (item.percent as i32) != before_pct;
         }
     }
     if changed {
-        if let Ok(list) = items.lock() {
-            save_history(&list);
-        }
+        let list = lock(items);
+        save_history(&list);
+    }
+    if changed || pct_changed {
+        emit_downloads_changed(items, changed);
     }
 }
 
@@ -270,6 +331,33 @@ fn engine_dir() -> Option<PathBuf> {
     Some(if up.exists() { up } else { dir.to_path_buf() })
 }
 
+/// aria2c for multi-connection direct downloads. On Windows the binary is
+/// embedded in the app and extracted once to %APPDATA%\Infallora\bin
+/// (install dirs under Program Files may not be writable).
+#[cfg(windows)]
+fn aria2_path() -> Option<String> {
+    let dir = settings_path().parent()?.join("bin");
+    let target = dir.join("aria2c.exe");
+    if target.exists() {
+        return Some(target.to_string_lossy().into_owned());
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let tmp = dir.join("aria2c.exe.tmp");
+    std::fs::write(&tmp, include_bytes!("../../aria2c.exe")).ok()?;
+    std::fs::rename(&tmp, &target).ok()?;
+    Some(target.to_string_lossy().into_owned())
+}
+
+#[cfg(not(windows))]
+fn aria2_path() -> Option<String> {
+    let candidate = engine_dir()?.join("aria2c");
+    if candidate.exists() {
+        Some(candidate.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
 fn command_first_line(program: &Path, arg: &str) -> Option<String> {
     let out = hidden_command(&program.to_string_lossy()).arg(arg).output().ok()?;
     if !out.status.success() {
@@ -285,21 +373,21 @@ fn local_ytdlp_version() -> String {
         .unwrap_or_default()
 }
 
-fn http_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .user_agent("Infallora")
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())
+/// HTTP via the OS-provided curl (ships with Windows 10+/macOS/most Linux).
+/// Replaces reqwest+tokio: far smaller binary, less memory, no TLS stack in-process.
+fn http_get_text(url: &str) -> Result<String, String> {
+    let out = hidden_command("curl")
+        .args(["-fsSL", "--max-time", "30", "-A", "Infallora", url])
+        .output()
+        .map_err(|e| format!("curl unavailable: {e}"))?;
+    if !out.status.success() {
+        return Err("request failed".to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn latest_ytdlp_version() -> Result<String, String> {
-    let text = http_client()?
-        .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
-        .send()
-        .map_err(|e| e.to_string())?
-        .text()
-        .map_err(|e| e.to_string())?;
+    let text = http_get_text("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     json.get("tag_name")
         .and_then(|v| v.as_str())
@@ -328,16 +416,20 @@ fn download_ytdlp() -> Result<String, String> {
     let target = dir.join(file);
     let tmp = dir.join(format!("{}.new", file));
 
-    let bytes = http_client()?
-        .get(url)
-        .send()
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .map_err(|e| e.to_string())?;
-    if bytes.len() < 1_000_000 {
+    let st = hidden_command("curl")
+        .args(["-fL", "--retry", "3", "--max-time", "600", "-A", "Infallora", "-o"])
+        .arg(&tmp)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("curl unavailable: {e}"))?;
+    if !st.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("download failed".to_string());
+    }
+    if std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+        let _ = std::fs::remove_file(&tmp);
         return Err("download too small".to_string());
     }
-    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -354,29 +446,156 @@ fn download_ytdlp() -> Result<String, String> {
     Ok(version)
 }
 
-fn find_recent_file(dir: &Path, hint: &str) -> Option<String> {
-    let entries = std::fs::read_dir(dir).ok()?;
+fn is_media_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "m4a" | "aac" | "opus" | "flac" | "ogg" | "wav"
+    )
+}
+
+/// "Title.f137" (DASH stream file) -> "Title" (final merged file stem).
+fn base_stem(stem: &str) -> String {
+    if let Some(pos) = stem.rfind(".f") {
+        let suffix = &stem[pos + 2..];
+        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return stem[..pos].to_string();
+        }
+    }
+    stem.to_string()
+}
+
+/// item.path is captured from yt-dlp's first "Destination:" line — the
+/// *intermediate* file (pre-merge `.f137.webm`, pre-extract `.webm` for an
+/// mp3, or a `.part`). After post-processing that file is deleted, so
+/// Open File/Folder pointed at nothing. Resolve to the real final file:
+/// exact hit -> `.part`-stripped hit -> same-stem media file -> recent
+/// file matching the title hint nearby.
+fn resolve_final_path(item_path: &str, title: &str, out_dir: &str) -> Option<String> {
+    if !item_path.is_empty() {
+        let p = PathBuf::from(item_path);
+        if p.is_file() {
+            return Some(item_path.to_string());
+        }
+        if p.extension().map(|e| e == "part").unwrap_or(false) {
+            let stripped = p.with_extension("");
+            if stripped.is_file() {
+                return Some(stripped.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let dir: PathBuf = if !item_path.is_empty()
+        && Path::new(item_path)
+            .parent()
+            .map(|d| !d.as_os_str().is_empty())
+            .unwrap_or(false)
+    {
+        Path::new(item_path).parent().unwrap().to_path_buf()
+    } else {
+        PathBuf::from(out_dir)
+    };
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return None;
+    }
+    let mut stems: Vec<String> = Vec::new();
+    let mut push_stem = |s: &str| {
+        for cand in [base_stem(s), s.to_string()] {
+            if !cand.is_empty() && !stems.contains(&cand) {
+                stems.push(cand);
+            }
+        }
+    };
+    if !item_path.is_empty() {
+        let p = Path::new(item_path);
+        if let Some(s) = p.file_stem() {
+            push_stem(&s.to_string_lossy());
+        }
+        if p.extension().map(|e| e == "part").unwrap_or(false) {
+            if let Some(s) = p.with_extension("").file_stem() {
+                push_stem(&s.to_string_lossy());
+            }
+        }
+    }
+    if !title.is_empty() && !title.starts_with("http") {
+        push_stem(title);
+    }
+    let hint: String = title.chars().take(20).collect();
     let now = std::time::SystemTime::now();
-    let mut best: Option<(std::time::SystemTime, String)> = None;
-    for entry in entries.flatten() {
+    let mut best_stem: Option<(std::time::SystemTime, String)> = None;
+    let mut best_hint: Option<(std::time::SystemTime, String)> = None;
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        if !hint.is_empty() && !name.contains(hint) {
+        let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        if !is_media_ext(&ext) {
             continue;
         }
-        let modified = entry.metadata().and_then(|m| m.modified()).ok()?;
-        let age = now.duration_since(modified).unwrap_or_default().as_secs();
-        if age > 600 {
-            continue;
-        }
-        if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
-            best = Some((modified, path.to_string_lossy().into_owned()));
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
+        let Some(stem_os) = path.file_stem() else { continue };
+        let stem = stem_os.to_string_lossy().into_owned();
+        let full = path.to_string_lossy().into_owned();
+        if stems.iter().any(|s| *s == stem || *s == base_stem(&stem)) {
+            if best_stem.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
+                best_stem = Some((modified, full));
+            }
+        } else if !hint.is_empty() && full.contains(&hint) {
+            let age = now.duration_since(modified).unwrap_or_default().as_secs();
+            if age <= 600 && best_hint.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
+                best_hint = Some((modified, full));
+            }
         }
     }
-    best.map(|(_, p)| p)
+    best_stem.or(best_hint).map(|(_, p)| p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(files: &[&str]) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("infallora-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in files {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn exact_path_wins() {
+        let dir = setup(&["My Video.mp4"]);
+        let exact = dir.join("My Video.mp4").to_string_lossy().into_owned();
+        assert_eq!(resolve_final_path(&exact, "", "").as_deref(), Some(exact.as_str()));
+    }
+
+    #[test]
+    fn resolves_extracted_audio() {
+        let dir = setup(&["My Video.mp3"]);
+        let stale = dir.join("My Video.webm").to_string_lossy().into_owned();
+        let got = resolve_final_path(&stale, "", "").unwrap();
+        assert!(got.ends_with("My Video.mp3"), "got {got}");
+    }
+
+    #[test]
+    fn resolves_merged_dash() {
+        let dir = setup(&["My Video.mp4"]);
+        let stale = dir.join("My Video.f137.webm").to_string_lossy().into_owned();
+        let got = resolve_final_path(&stale, "", "").unwrap();
+        assert!(got.ends_with("My Video.mp4"), "got {got}");
+    }
+
+    #[test]
+    fn resolves_part_suffix() {
+        let dir = setup(&["My Video.mp4"]);
+        let stale = dir.join("My Video.mp4.part").to_string_lossy().into_owned();
+        let got = resolve_final_path(&stale, "", "").unwrap();
+        assert!(got.ends_with("My Video.mp4"), "got {got}");
+    }
 }
 
 fn downloads_active(state: &State<'_, DownloadState>) -> bool {
@@ -388,19 +607,27 @@ fn downloads_active(state: &State<'_, DownloadState>) -> bool {
 }
 
 #[tauri::command]
-fn engine_versions() -> serde_json::Value {
-    serde_json::json!({
-        "current": local_ytdlp_version(),
-        "latest": latest_ytdlp_version().unwrap_or_default(),
+async fn engine_versions() -> serde_json::Value {
+    // Was a sync command: spawned yt-dlp + did a 30s HTTP call on the command
+    // thread, freezing the UI. Run blocking work off-thread.
+    tauri::async_runtime::spawn_blocking(|| {
+        serde_json::json!({
+            "current": local_ytdlp_version(),
+            "latest": latest_ytdlp_version().unwrap_or_default(),
+        })
     })
+    .await
+    .unwrap_or_else(|_| serde_json::json!({"current": "", "latest": ""}))
 }
 
 #[tauri::command]
-fn update_engine(state: State<'_, DownloadState>) -> Result<String, String> {
+async fn update_engine(state: State<'_, DownloadState>) -> Result<String, String> {
     if downloads_active(&state) {
         return Err("busy".to_string());
     }
-    download_ytdlp()
+    tauri::async_runtime::spawn_blocking(download_ytdlp)
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 fn build_args(
@@ -418,7 +645,10 @@ fn build_args(
     out_dir: &str,
     speed_limit: &str,
     multi_audio: bool,
+    concurrent_fragments: usize,
+    aria2: Option<String>,
 ) -> Vec<String> {
+    let fragments = concurrent_fragments.clamp(1, 16).to_string();
     let mut args = vec![
         "--newline".to_string(),
         "--no-colors".to_string(),
@@ -426,6 +656,16 @@ fn build_args(
         "20".to_string(),
         "--js-runtimes".to_string(),
         "node".to_string(),
+        // Fetch fragments in parallel: the main "full speed" lever for
+        // fragmented (HLS/DASH/YouTube) sources. Default 8, user-changeable.
+        "--concurrent-fragments".to_string(),
+        fragments,
+        "--buffer-size".to_string(),
+        "1M".to_string(),
+        "--fragment-retries".to_string(),
+        "10".to_string(),
+        "--retries".to_string(),
+        "10".to_string(),
     ];
     if !playlist {
         args.push("--no-playlist".into());
@@ -489,9 +729,8 @@ fn build_args(
     if (mode == "video" || mode == "mute")
         && (format == "mp4" || format == "webm" || format == "mkv")
     {
+        // Remux only, never re-encode: seconds instead of minutes, no quality loss.
         args.push("--merge-output-format".into());
-        args.push(format.to_string());
-        args.push("--recode-video".into());
         args.push(format.to_string());
     }
 
@@ -499,6 +738,13 @@ fn build_args(
     if !cookies.is_empty() {
         args.push("--cookies".into());
         args.push(cookies);
+    } else if let Some(aria) = aria2 {
+        // aria2: 8 parallel connections for direct (non-fragmented) files.
+        // Skipped when cookies are in play (aria2 would not send them).
+        args.push("--external-downloader".into());
+        args.push(aria);
+        args.push("--external-downloader-args".into());
+        args.push("-x8 -s8 -k1M --file-allocation=none --console-log-level=warn".into());
     }
     if !subtitle_lang.is_empty() {
         args.push("--write-subs".into());
@@ -640,6 +886,8 @@ fn run_download(
         out_dir,
         &current_settings.speed_limit,
         current_settings.multi_audio,
+        current_settings.concurrent_fragments,
+        aria2_path(),
     );
     if let Some(dir) = find_ffmpeg_dir(&ytdlp) {
         args.push("--ffmpeg-location".into());
@@ -650,10 +898,10 @@ fn run_download(
     let mut final_status = None;
     for attempt in 0..3 {
     {
-        let (lock, cvar) = &*gate;
-        let mut g = lock.lock().unwrap();
+        let (mutex, cvar) = &*gate;
+        let mut g = lock(mutex);
         while g.active >= g.limit.max(1) {
-            g = cvar.wait(g).unwrap();
+            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         g.active += 1;
     }
@@ -667,8 +915,8 @@ fn run_download(
         Ok(c) => c,
         Err(e) => {
             {
-                let (lock, cvar) = &*gate;
-                let mut g = lock.lock().unwrap();
+                let (mutex, cvar) = &*gate;
+                let mut g = lock(mutex);
                 g.active = g.active.saturating_sub(1);
                 cvar.notify_one();
             }
@@ -690,42 +938,69 @@ fn run_download(
     let stderr_items = items.clone();
     let stderr_thread = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
+            // Stream-process stderr: keep only the first error + counters.
+            // (Was: accumulate every line in a Vec — unbounded memory on long downloads.)
             let reader = BufReader::new(stderr);
-            let mut raw: Vec<String> = Vec::new();
-            let mut errors: Vec<String> = Vec::new();
+            let mut first_error: Option<String> = None;
+            let mut error_count = 0usize;
+            let mut forbidden = false;
             for line in reader.lines().map_while(Result::ok) {
-                let line = line.trim().to_string();
+                let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
-                raw.push(line.clone());
+                if line.contains("403") || line.contains("Forbidden") {
+                    forbidden = true;
+                }
                 if line.starts_with("ERROR:") {
-                    errors.push(friendly_error(line.trim_start_matches("ERROR:").trim()));
+                    error_count += 1;
+                    if first_error.is_none() {
+                        first_error = Some(friendly_error(line.trim_start_matches("ERROR:").trim()));
+                    }
                 }
             }
-            let forbidden = raw.iter().any(|l| l.contains("403") || l.contains("Forbidden"));
-            if !errors.is_empty() {
-                let first = errors[0].clone();
-                let count = errors.len();
+            if let Some(first) = first_error {
                 update_item(&stderr_items, id, |i| {
                     i.status = "error".into();
-                    i.message = if count > 1 {
-                        format!("{} (+{} more)", first, count - 1)
+                    i.message = if error_count > 1 {
+                        format!("{} (+{} more)", first, error_count - 1)
                     } else {
                         first
                     };
                 });
             }
-            (errors.len(), forbidden)
+            (error_count, forbidden)
         })
     });
 
     if let Some(stdout) = child.stdout.take() {
+        // Throttle UI writes: yt-dlp emits many lines/sec; only touch shared
+        // state when the integer percent actually changes (or key lines arrive).
+        let mut last_pct: i32 = -1;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let line = line.trim().to_string();
+            let line = line.trim();
             if line.is_empty() {
                 continue;
             }
+            let pct_int = line
+                .split_whitespace()
+                .find(|t| t.ends_with('%'))
+                .and_then(|t| t.trim_end_matches('%').parse::<f64>().ok())
+                .map(|v| v as i32);
+            let important = line.starts_with("ERROR:")
+                || line.contains("Destination:")
+                || line.contains("has already been downloaded");
+            if !important {
+                match pct_int {
+                    Some(p) if p == last_pct => continue,
+                    Some(p) => last_pct = p,
+                    None => continue,
+                }
+            }
+            if let Some(p) = pct_int {
+                last_pct = p;
+            }
+            let line = line.to_string();
             update_item(&items, id, |i| parse_progress(&line, i));
         }
     }
@@ -742,8 +1017,8 @@ fn run_download(
         map.remove(&id);
     }
     {
-        let (lock, cvar) = &*gate;
-        let mut g = lock.lock().unwrap();
+        let (mutex, cvar) = &*gate;
+        let mut g = lock(mutex);
         g.active = g.active.saturating_sub(1);
         cvar.notify_one();
     }
@@ -765,9 +1040,10 @@ fn run_download(
             return;
         }
         let ok = final_status.map(|s| s.success()).unwrap_or(false);
-        if ok && i.path.is_empty() {
-            let hint: String = i.title.chars().take(20).collect();
-            if let Some(found) = find_recent_file(Path::new(&out_dir), &hint) {
+        if ok {
+            // i.path may point at the deleted intermediate (pre-merge /
+            // pre-extract file): resolve to the real final file.
+            if let Some(found) = resolve_final_path(&i.path, &i.title, &out_dir) {
                 i.path = found;
             }
         }
@@ -834,7 +1110,7 @@ fn start_download(
     state: State<'_, DownloadState>,
 ) -> u64 {
     let id = {
-        let mut next = state.next_id.lock().unwrap();
+        let mut next = lock(&state.next_id);
         *next += 1;
         *next
     };
@@ -850,17 +1126,23 @@ fn start_download(
         path: String::new(),
         message: String::new(),
     };
-    if let Ok(mut list) = state.items.lock() {
+    {
+        let mut list = lock(&state.items);
         list.push(item);
+        while list.len() > 100 {
+            match list.iter().position(|i| matches!(i.status.as_str(), "done" | "error" | "canceled")) {
+                Some(pos) => { list.remove(pos); }
+                None => break,
+            }
+        }
         save_history(&list);
     }
+    emit_downloads_changed(&state.items, true);
 
     {
         let limit = get_settings().max_concurrent.max(1);
-        let (lock, _) = &*state.gate;
-        if let Ok(mut g) = lock.lock() {
-            g.limit = limit;
-        }
+        let (mutex, _) = &*state.gate;
+        lock(mutex).limit = limit;
     }
 
     let items = state.items.clone();
@@ -951,9 +1233,9 @@ fn open_path(path: String) {
 }
 
 #[cfg(windows)]
-fn open_file_inner(path: &str) {
+fn shell_open(target: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     let result = unsafe {
         ShellExecuteW(
@@ -966,13 +1248,20 @@ fn open_file_inner(path: &str) {
         )
     };
     if result as i32 <= 32 {
-        let _ = hidden_command("explorer").arg(format!("/select,{}", path)).spawn();
+        let _ = hidden_command("explorer").arg(target).spawn();
     }
 }
 
 #[cfg(not(windows))]
+fn shell_open(target: &str) {
+    let _ = hidden_command("xdg-open").arg(target).spawn();
+}
+
 fn open_file_inner(path: &str) {
-    let _ = hidden_command("xdg-open").arg(path).spawn();
+    // Resolve first: stored paths can be stale intermediates (see
+    // resolve_final_path). Falls back to the raw path if nothing matches.
+    let resolved = resolve_final_path(path, "", "").unwrap_or_else(|| path.to_string());
+    shell_open(&resolved);
 }
 
 #[tauri::command]
@@ -982,13 +1271,19 @@ fn open_file(path: String) {
 
 #[tauri::command]
 fn open_folder(path: String) {
-    #[cfg(windows)]
-    let _ = hidden_command("explorer").arg(format!("/select,{}", path)).spawn();
-    #[cfg(not(windows))]
-    {
-        let parent = PathBuf::from(&path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let _ = hidden_command("xdg-open").arg(parent).spawn();
-    }
+    // Open the containing folder itself via ShellExecute (wide string, so
+    // spaces/unicode paths are safe). The old `explorer /select,<path>`
+    // broke on paths with spaces and on stale intermediate paths.
+    let resolved = resolve_final_path(&path, "", "").unwrap_or_else(|| path.clone());
+    let dir = if Path::new(&resolved).is_dir() {
+        resolved.clone()
+    } else {
+        Path::new(&resolved)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| resolved.clone())
+    };
+    shell_open(&dir);
 }
 
 fn settings_path() -> PathBuf {
@@ -999,23 +1294,121 @@ fn settings_path() -> PathBuf {
     }
 }
 
-#[tauri::command]
-fn get_settings() -> AppSettings {
-    let path = settings_path();
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn settings_cache() -> &'static Mutex<AppSettings> {
+    static CACHE: OnceLock<Mutex<AppSettings>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let loaded = std::fs::read_to_string(settings_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
 }
 
 #[tauri::command]
-fn set_settings(settings: AppSettings) -> Result<(), String> {
-    let path = settings_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+fn get_settings() -> AppSettings {
+    // Cached in memory: was re-reading + re-parsing settings.json from disk on
+    // every call (theme poll every 2s, tray labels, every download start...).
+    lock(settings_cache()).clone()
+}
+
+fn write_settings(settings: &AppSettings) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    atomic_write(&settings_path(), &json)
+}
+
+#[tauri::command]
+fn set_settings(mut settings: AppSettings) -> Result<(), String> {
+    // Guard: some callers (Settings screen) don't carry a download_dir and
+    // used to wipe the saved folder on every save.
+    if settings.download_dir.trim().is_empty() {
+        let existing = get_settings();
+        if !existing.download_dir.trim().is_empty() {
+            settings.download_dir = existing.download_dir;
+        }
     }
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    if settings.mode.trim().is_empty() {
+        let existing = get_settings();
+        if !existing.mode.trim().is_empty() {
+            settings.mode = existing.mode;
+        }
+    }
+    if settings.concurrent_fragments == 0 {
+        let existing = get_settings();
+        settings.concurrent_fragments = if existing.concurrent_fragments > 0 {
+            existing.concurrent_fragments
+        } else {
+            8
+        };
+    }
+    write_settings(&settings)?;
+    *lock(settings_cache()) = settings;
+    Ok(())
+}
+
+/// Persist ONLY the save folder, preserving every other setting.
+/// This is the fix for "my save folder is not saved": picking/typing a folder
+/// in the main window now calls this immediately.
+#[tauri::command]
+fn set_download_dir(dir: String) -> Result<(), String> {
+    let mut settings = get_settings();
+    settings.download_dir = dir;
+    write_settings(&settings)?;
+    *lock(settings_cache()) = settings;
+    Ok(())
+}
+
+/// Merge a partial settings patch (only the keys sent are changed).
+/// Used by the main window to persist mode/quality/etc. instantly.
+#[tauri::command]
+fn patch_settings(patch: serde_json::Value) -> Result<AppSettings, String> {
+    let mut merged = serde_json::to_value(get_settings()).map_err(|e| e.to_string())?;
+    if let (serde_json::Value::Object(patch_map), serde_json::Value::Object(cur_map)) =
+        (&patch, &mut merged)
+    {
+        for (k, v) in patch_map {
+            cur_map.insert(k.clone(), v.clone());
+        }
+    }
+    let settings: AppSettings = serde_json::from_value(merged).map_err(|e| e.to_string())?;
+    write_settings(&settings)?;
+    *lock(settings_cache()) = settings.clone();
+    Ok(settings)
+}
+
+// --- Custom (macOS-style) window controls: native decorations are disabled ---
+
+#[tauri::command]
+fn win_minimize(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.minimize();
+    }
+}
+
+#[tauri::command]
+fn win_toggle_maximize(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        if w.is_maximized().unwrap_or(false) {
+            let _ = w.unmaximize();
+        } else {
+            let _ = w.maximize();
+        }
+    }
+}
+
+#[tauri::command]
+fn win_close(app: AppHandle) {
+    // Same behaviour as the old Windows X: CloseRequested handler hides to tray.
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.close();
+    }
+}
+
+#[tauri::command]
+fn win_start_drag(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.start_dragging();
+    }
 }
 
 #[tauri::command]
@@ -1323,8 +1716,7 @@ fn list_playlist_blocking(url: &str) -> Result<Vec<PlaylistEntry>, String> {
     Ok(entries)
 }
 
-#[tauri::command]
-fn resolve_output(out_dir: String, url: String, filename_style: String) -> Result<serde_json::Value, String> {
+fn resolve_output_blocking(out_dir: String, url: String, filename_style: String) -> Result<serde_json::Value, String> {
     let ytdlp = find_ytdlp().ok_or_else(|| "yt-dlp.exe not found".to_string())?;
     let style = if filename_style.starts_with("copy:") {
         "basic".to_string()
@@ -1364,13 +1756,24 @@ fn resolve_output(out_dir: String, url: String, filename_style: String) -> Resul
 }
 
 #[tauri::command]
-fn search_videos(query: String) -> Result<Vec<PlaylistEntry>, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let target = format!("ytsearch20:{}", query);
-    list_playlist_blocking(&target)
+async fn resolve_output(out_dir: String, url: String, filename_style: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || resolve_output_blocking(out_dir, url, filename_style))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+#[tauri::command]
+async fn search_videos(query: String) -> Result<Vec<PlaylistEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target = format!("ytsearch20:{query}");
+        list_playlist_blocking(&target)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 #[tauri::command]
@@ -1410,6 +1813,7 @@ fn main() {
         .plugin(tauri_plugin_deep_link::init())
         .manage(DownloadState::default())
         .setup(|app| {
+            *lock(app_handle_slot()) = Some(app.handle().clone());
             {
                 use tauri_plugin_notification::NotificationExt;
                 let _ = app.notification().on_action(|action| {
@@ -1422,10 +1826,16 @@ fn main() {
                     if !path.is_empty() { open_file_inner(path); }
                 });
             }
-            std::thread::spawn(|| {
+            let updater_handle = app.handle().clone();
+            std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(8));
                 if !get_settings().engine_auto_update {
                     return;
+                }
+                if let Some(state) = updater_handle.try_state::<DownloadState>() {
+                    if downloads_active(&state) {
+                        return;
+                    }
                 }
                 let current = local_ytdlp_version();
                 let latest = match latest_ytdlp_version() {
@@ -1507,6 +1917,12 @@ fn main() {
             list_formats,
             get_settings,
             set_settings,
+            set_download_dir,
+            patch_settings,
+            win_minimize,
+            win_toggle_maximize,
+            win_close,
+            win_start_drag,
             open_settings,
             close_settings,
             pick_folder,

@@ -7,6 +7,11 @@ const invoke = internals
 const $ = (id) => document.getElementById(id);
 
 const state = {
+  download_dir: '',
+  playlist: false,
+  mode: 'auto',
+  low_power: false,
+  concurrent_fragments: 8,
   theme: 'system',
   reduce_motion: false,
   quality: 'best',
@@ -136,6 +141,10 @@ function setToggle(id, on) {
     const row = $('reduceMotionRow');
     if (row) row.classList.toggle('active', on);
   }
+  if (id === 'lowPower') {
+    const stateEl = $('lowPowerState');
+    if (stateEl) stateEl.textContent = on ? 'on' : 'off';
+  }
 }
 
 const previews = {
@@ -178,6 +187,7 @@ function fill(settings) {
   setSeg('audiofmt', state.audio_format);
   setSeg('filename', state.filename_style);
   setSeg('concurrent', state.max_concurrent);
+  setSeg('fragments', state.concurrent_fragments || 8);
   setSeg('saving', state.saving_method);
   setSeg('autoUpdate', state.auto_update ? 'on' : 'off');
   setSeg('engineUpdate', state.engine_auto_update ? 'on' : 'off');
@@ -188,6 +198,8 @@ function fill(settings) {
   setToggle('metadata', state.metadata);
   setToggle('writeThumbnail', state.write_thumbnail);
   setToggle('multiAudio', state.multi_audio);
+  setToggle('lowPower', state.low_power === true);
+  document.documentElement.dataset.lowPower = state.low_power ? 'true' : 'false';
   $('subtitleLang').value = state.subtitle_lang || '';
   syncLanguage(state.subtitle_lang);
   $('cookiesFile').value = state.cookies_file || '';
@@ -201,6 +213,12 @@ function fill(settings) {
 
 function collect() {
   return {
+    // Was missing download_dir/playlist: every Settings save wiped the saved folder.
+    download_dir: state.download_dir || '',
+    playlist: state.playlist === true,
+    mode: state.mode || 'auto',
+    low_power: state.low_power === true,
+    concurrent_fragments: Number(state.concurrent_fragments) || 8,
     theme: state.theme,
     reduce_motion: state.reduce_motion,
     quality: state.quality,
@@ -261,6 +279,7 @@ document.querySelectorAll('.set-seg [data-group]').forEach((btn) => {
     if (group === 'audiofmt') state.audio_format = value;
     if (group === 'filename') { state.filename_style = value; renderPreview(value); }
     if (group === 'concurrent') state.max_concurrent = Number(value);
+    if (group === 'fragments') state.concurrent_fragments = Number(value);
     if (group === 'saving') state.saving_method = value;
     if (group === 'autoUpdate') state.auto_update = value === 'on';
     if (group === 'engineUpdate') state.engine_auto_update = value === 'on';
@@ -357,6 +376,12 @@ document.querySelectorAll('.opt-chip[data-lang]').forEach((btn) => {
 
 $('subtitleLang').addEventListener('input', (e) => syncLanguage(e.target.value.trim()));
 
+$('lowPower').addEventListener('click', () => {
+  state.low_power = !state.low_power;
+  setToggle('lowPower', state.low_power);
+  document.documentElement.dataset.lowPower = state.low_power ? 'true' : 'false';
+});
+
 $('reduceMotion').addEventListener('click', () => {
   state.reduce_motion = !state.reduce_motion;
   setToggle('reduceMotion', state.reduce_motion);
@@ -400,7 +425,16 @@ $('closeBtn').addEventListener('click', () => {
 
 $('saveBtn').addEventListener('click', async () => {
   try {
-    await invoke('set_settings', { settings: collect() });
+    const payload = collect();
+    try {
+      // Fresh values win for fields owned by the main window (folder/playlist),
+      // in case they changed after this page loaded.
+      const fresh = await invoke('get_settings');
+      if (fresh && fresh.download_dir) payload.download_dir = fresh.download_dir;
+      if (fresh && typeof fresh.playlist === 'boolean') payload.playlist = fresh.playlist;
+      if (fresh && fresh.mode) payload.mode = fresh.mode;
+    } catch (_) { /* keep collected values */ }
+    await invoke('set_settings', { settings: payload });
     $('setStatus').textContent = window.I18n.t('set.saved');
   } catch (e) {
     $('setStatus').textContent = String(e);
@@ -411,10 +445,19 @@ $('resetBtn').addEventListener('click', () => {
   fill({
     theme: 'system', reduce_motion: false, quality: 'best', codec: 'h264', format: 'auto',
     allow_h265: false, bitrate: 'best', audio_format: 'mp3', filename_style: 'basic',
-    metadata: true, write_thumbnail: false, multi_audio: false, cookies_file: '', subtitle_lang: '', saving_method: 'download', max_concurrent: 3, extra_args: '', speed_limit: '', auto_update: true, language: 'system', engine_auto_update: true, palette: 'violet',
+    metadata: true, write_thumbnail: false, multi_audio: false, cookies_file: '', subtitle_lang: '', saving_method: 'download', max_concurrent: 3, extra_args: '', speed_limit: '', auto_update: true, language: 'system', engine_auto_update: true, palette: 'violet', low_power: false, concurrent_fragments: 8, mode: 'auto',
   });
   window.I18n.setLanguage('system');
   $('setStatus').textContent = window.I18n.t('set.restored');
+});
+
+// Re-fill from disk-backed settings every time Settings opens, so choices
+// made in the main window (persisted via patch_settings) are never stale.
+window.addEventListener('infallora:settings-open', async () => {
+  try {
+    const settings = await invoke('get_settings');
+    if (settings) fill(settings);
+  } catch (_) { /* keep current form state */ }
 });
 
 (async function init() {
